@@ -1747,6 +1747,49 @@ RunService.Heartbeat:Connect(function()
     end
 end)
 
+-- ============ WALK SPEED / JUMP POWER ============
+Settings.WalkSpeedEnabled = false
+Settings.WalkSpeedValue = 16
+Settings.JumpPowerEnabled = false
+Settings.JumpPowerValue = 50
+
+-- Values the humanoid had before we touched it, restored when a feature is switched off.
+local movementOriginals = setmetatable({}, { __mode = "k" })
+
+RunService.Heartbeat:Connect(function()
+    local char = player.Character
+    local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+    if not humanoid or humanoid.Health <= 0 then return end
+
+    local saved = movementOriginals[humanoid]
+    if not saved then
+        saved = {}
+        movementOriginals[humanoid] = saved
+    end
+
+    if Settings.WalkSpeedEnabled then
+        if saved.WalkSpeed == nil then saved.WalkSpeed = humanoid.WalkSpeed end
+        humanoid.WalkSpeed = Settings.WalkSpeedValue
+    elseif saved.WalkSpeed ~= nil then
+        humanoid.WalkSpeed = saved.WalkSpeed
+        saved.WalkSpeed = nil
+    end
+
+    if Settings.JumpPowerEnabled then
+        if saved.JumpPower == nil then
+            saved.JumpPower = humanoid.JumpPower
+            saved.UseJumpPower = humanoid.UseJumpPower
+        end
+        humanoid.UseJumpPower = true
+        humanoid.JumpPower = Settings.JumpPowerValue
+    elseif saved.JumpPower ~= nil then
+        humanoid.UseJumpPower = saved.UseJumpPower
+        humanoid.JumpPower = saved.JumpPower
+        saved.JumpPower = nil
+        saved.UseJumpPower = nil
+    end
+end)
+
 -- ============ VEHICLE MOD ============
 local carContainer = workspace:WaitForChild("CarContainer")
 local listcars = {}
@@ -3346,14 +3389,115 @@ Library = (function()
     Lib.Platform = detectPlatform()
     Lib.MobileMode = Lib.Platform == "Mobile"
 
-    -- Touch button that opens and closes the menu.
+    -- Touch button that opens and closes the menu: draggable, with a custom shape, size, opacity, color and text.
+    Lib.Icon = { Shape = "Circle", Size = 44, Opacity = 1, Color = Theme.Accent, Text = "R", FX = nil, FY = nil }
+    Lib.IconShapes = { "Circle", "Rounded", "Square" }
+    local IconFile = "RagWare/icon.json"
+    local IconJson = game:GetService("HttpService") -- local JSON only, no requests
+    local canSaveIcon = typeof(writefile) == "function" and typeof(readfile) == "function" and typeof(isfile) == "function"
+        and typeof(makefolder) == "function" and typeof(isfolder) == "function"
+
     local mobileToggle = button(gui, "R", {
-        Position = UDim2.new(0, 12, 0.35, 0), Size = UDim2.fromOffset(44, 44),
-        Font = Enum.Font.GothamBlack, TextSize = 20, TextColor3 = Theme.Accent, Visible = Lib.MobileMode,
+        Font = Enum.Font.GothamBlack, TextColor3 = Theme.Accent, Visible = Lib.MobileMode, ZIndex = 5,
     })
-    corner(mobileToggle, 22)
-    stroke(mobileToggle, Theme.Accent)
-    mobileToggle.MouseButton1Click:Connect(function() Lib.SetVisible(not window.Visible) end)
+    local iconCorner = new("UICorner", { CornerRadius = UDim.new(0.5, 0) }, mobileToggle)
+    local iconStroke = new("UIStroke", { Color = Theme.Accent, Thickness = 1.5, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, mobileToggle)
+
+    local function screenSize()
+        local size = gui.AbsoluteSize
+        if size.X < 1 or size.Y < 1 then size = camera.ViewportSize end
+        return size
+    end
+    local function iconDimensions()
+        return Lib.Icon.Size, Lib.Icon.Size
+    end
+
+    function Lib.ApplyIcon()
+        local icon = Lib.Icon
+        local width, height = iconDimensions()
+        local screen = screenSize()
+        if icon.FX == nil or icon.FY == nil then
+            icon.FX = math.clamp(12 / math.max(screen.X - width, 1), 0, 1)
+            icon.FY = 0.35
+        end
+        mobileToggle.Size = UDim2.fromOffset(width, height)
+        -- scale positioning with a matching negative offset keeps the whole icon on screen at any resolution
+        mobileToggle.Position = UDim2.new(icon.FX, -icon.FX * width, icon.FY, -icon.FY * height)
+        mobileToggle.BackgroundTransparency = 1 - icon.Opacity
+        mobileToggle.Text = icon.Text
+        mobileToggle.TextSize = math.clamp(math.floor(height * 0.45), 12, 36)
+        mobileToggle.TextColor3 = icon.Color
+        iconStroke.Color = icon.Color
+        if icon.Shape == "Circle" then
+            iconCorner.CornerRadius = UDim.new(0.5, 0)
+        elseif icon.Shape == "Rounded" then
+            iconCorner.CornerRadius = UDim.new(0, math.floor(height * 0.25))
+        else
+            iconCorner.CornerRadius = UDim.new(0, 0)
+        end
+    end
+
+    local function saveIconPosition()
+        if not canSaveIcon then return end
+        pcall(function()
+            if not isfolder("RagWare") then makefolder("RagWare") end
+            writefile(IconFile, IconJson:JSONEncode({ fx = Lib.Icon.FX, fy = Lib.Icon.FY }))
+        end)
+    end
+
+    function Lib.ResetIconPosition()
+        Lib.Icon.FX, Lib.Icon.FY = nil, nil
+        Lib.ApplyIcon()
+        saveIconPosition()
+    end
+
+    -- Saved position, if any. Both fractions must be real numbers inside 0..1.
+    if canSaveIcon then
+        pcall(function()
+            if not isfile(IconFile) then return end
+            local saved = IconJson:JSONDecode(readfile(IconFile))
+            local function fraction(n) return type(n) == "number" and n == n and n >= 0 and n <= 1 end
+            if type(saved) == "table" and fraction(saved.fx) and fraction(saved.fy) then
+                Lib.Icon.FX, Lib.Icon.FY = saved.fx, saved.fy
+            end
+        end)
+    end
+    Lib.ApplyIcon()
+
+    -- Tap opens the menu, dragging moves the icon. Movement under 8 px still counts as a tap.
+    local iconDown, iconMoved, iconStart, iconOrigin = false, false, Vector2.new(0, 0), Vector2.new(0, 0)
+    mobileToggle.InputBegan:Connect(function(input)
+        if not isPress(input) then return end
+        closePopup()
+        iconDown, iconMoved = true, false
+        iconStart = Vector2.new(input.Position.X, input.Position.Y)
+        -- Start from the icon's own saved position, not AbsolutePosition, which can include the top-bar inset
+        -- and made the icon jump up when grabbed. Only the finger's movement is used from here on.
+        local width, height = iconDimensions()
+        local screen = screenSize()
+        iconOrigin = Vector2.new(Lib.Icon.FX * math.max(screen.X - width, 1), Lib.Icon.FY * math.max(screen.Y - height, 1))
+        activeDrag = function(position)
+            if not iconDown then return end
+            local delta = Vector2.new(position.X, position.Y) - iconStart
+            if not iconMoved and delta.Magnitude < 8 then return end
+            iconMoved = true
+            local target = iconOrigin + delta
+            local width, height = iconDimensions()
+            local screen = screenSize()
+            Lib.Icon.FX = math.clamp(target.X / math.max(screen.X - width, 1), 0, 1)
+            Lib.Icon.FY = math.clamp(target.Y / math.max(screen.Y - height, 1), 0, 1)
+            Lib.ApplyIcon()
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        if not iconDown or not isPress(input) then return end
+        iconDown = false
+        if iconMoved then
+            saveIconPosition()
+        else
+            Lib.SetVisible(not window.Visible)
+        end
+    end)
 
     function Lib.SetMobileMode(enabled)
         Lib.MobileMode = enabled == true
@@ -4109,6 +4253,10 @@ end)();
     movement:Toggle("Noclip", function() return Settings.NoclipEnabled end, env.SetNoclipEnabled)
     movement:Toggle("Infinite jump", function() return Settings.InfiniteJumpEnabled end, env.SetInfiniteJumpEnabled)
     movement:Toggle("Infinite stamina", setting("InfiniteStamina"))
+    movement:Toggle("Walk speed", setting("WalkSpeedEnabled"))
+    movement:Slider("Walk speed value", 16, 200, 1, setting("WalkSpeedValue"))
+    movement:Toggle("Jump power", setting("JumpPowerEnabled"))
+    movement:Slider("Jump power value", 50, 300, 1, setting("JumpPowerValue"))
     movement:Slider("Spinbot (deg/frame)", 0, 90, 1, setting("SpinbotSpeed"))
 
     local protect = character:Group("Protection", 2)
@@ -4537,6 +4685,21 @@ end)();
         Library.SetMobileMode(Library.Platform == "Mobile")
         Library:Notify({ Title = "Device", Description = "Detected " .. Library.Platform, Time = 3 })
     end)
+
+    local iconGroup = menu:Group("Mobile Icon", 2)
+    iconGroup:Dropdown("Shape", Library.IconShapes,
+        function() return Library.Icon.Shape end,
+        function(v) Library.Icon.Shape = v Library.ApplyIcon() end)
+    iconGroup:Slider("Size", 30, 90, 1,
+        function() return Library.Icon.Size end,
+        function(v) Library.Icon.Size = v Library.ApplyIcon() end)
+    iconGroup:Slider("Opacity", 0.2, 1, 0.05,
+        function() return Library.Icon.Opacity end,
+        function(v) Library.Icon.Opacity = v Library.ApplyIcon() end)
+    iconGroup:Color("Color",
+        function() return Library.Icon.Color end,
+        function(v) Library.Icon.Color = v Library.ApplyIcon() end)
+    iconGroup:Button("Reset icon position", Library.ResetIconPosition)
 
     runAutoload()
 
