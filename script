@@ -3842,15 +3842,128 @@ Library = (function()
         end)
     end
 
-    function Group:Button(label, callback)
-        local row = self:_row(nil, 26)
-        local object = button(row, label, { Size = UDim2.fromScale(1, 1) })
+    -- Action button. With `confirm`, the first tap arms it ("Confirm?" for 3 seconds) and the second tap runs it.
+    local function actionButton(parent, label, callback, confirm, size)
+        local object = button(parent, label, { Size = size })
         corner(object)
         stroke(object)
+        local armed = nil
+        local function disarm()
+            armed = nil
+            object.Text = label
+            object.TextColor3 = Theme.Text
+        end
         object.MouseButton1Click:Connect(function()
             closePopup()
+            if confirm and not armed then
+                local token = {}
+                armed = token
+                object.Text = "Confirm?"
+                object.TextColor3 = Color3.fromRGB(255, 110, 110)
+                task.delay(3, function()
+                    if armed == token then disarm() end
+                end)
+                return
+            end
+            if armed then disarm() end
             safe(callback)
         end)
+        return object
+    end
+
+    function Group:Button(label, callback, confirm)
+        local row = self:_row(nil, 26)
+        actionButton(row, label, callback, confirm, UDim2.fromScale(1, 1))
+    end
+
+    -- Several buttons side by side: specs = { { label, callback, confirm }, ... }
+    function Group:Buttons(specs)
+        local row = self:_row(nil, 26)
+        list(row, 6, Enum.FillDirection.Horizontal)
+        local count = #specs
+        for _, spec in ipairs(specs) do
+            actionButton(row, spec[1], spec[2], spec[3], UDim2.new(1 / count, -(6 * (count - 1)) / count, 1, 0))
+        end
+    end
+
+    -- Read-only text that follows a function (wraps, refreshes with the menu).
+    function Group:Label(getText, height)
+        local row = self:_row(nil, height or 16)
+        local label = text(row, "", {
+            Size = UDim2.fromScale(1, 1), TextColor3 = Theme.Dim, TextSize = 11, TextWrapped = true,
+            TextTruncate = Enum.TextTruncate.None, TextYAlignment = Enum.TextYAlignment.Top,
+        })
+        local shown = nil
+        local function refresh()
+            local value = tostring(getText())
+            if value ~= shown then
+                shown = value
+                label.Text = value
+            end
+        end
+        table.insert(refreshers, refresh)
+        refresh()
+    end
+
+    -- Scrollable single-choice list that rebuilds itself when its items or the selection change.
+    -- getItems returns { { Name = "...", Badge = "..." or nil }, ... } already sorted.
+    function Group:List(height, getItems, get, set, emptyText)
+        local frame = new("Frame", {
+            Size = UDim2.new(1, 0, 0, height), BackgroundColor3 = Theme.Field, BorderSizePixel = 0,
+        }, self.Content)
+        corner(frame, 5)
+        stroke(frame)
+        local scroll = new("ScrollingFrame", {
+            Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0,
+            ScrollBarThickness = 3, ScrollBarImageColor3 = Theme.Accent,
+            CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        }, frame)
+        list(scroll, 2)
+        pad(scroll, 4, 4, 4, 4)
+        local empty = text(frame, emptyText or "Empty", {
+            Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, TextColor3 = Theme.Dim, Visible = false,
+        })
+        local rows, signature = {}, nil
+        local function refresh()
+            local items = getItems()
+            local selected = get()
+            local parts = { tostring(selected), tostring(Lib.ThemeVersion) }
+            for _, item in ipairs(items) do table.insert(parts, item.Name .. "|" .. (item.Badge or "")) end
+            local current = table.concat(parts, "\n")
+            if current == signature then return end
+            signature = current
+            for _, row in ipairs(rows) do row:Destroy() end
+            rows = {}
+            empty.Visible = #items == 0
+            for index, item in ipairs(items) do
+                local isSelected = item.Name == selected
+                local row = button(scroll, "", {
+                    Size = UDim2.new(1, 0, 0, 24), LayoutOrder = index,
+                    BackgroundColor3 = Theme.Field:Lerp(Theme.Accent, 0.2),
+                    BackgroundTransparency = isSelected and 0 or 1,
+                })
+                corner(row, 4)
+                local badgeWidth = item.Badge and 74 or 0
+                text(row, item.Name, {
+                    Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -(16 + badgeWidth), 1, 0),
+                    TextColor3 = isSelected and Theme.Accent or Theme.Text,
+                })
+                if item.Badge then
+                    text(row, item.Badge, {
+                        Position = UDim2.new(1, -(badgeWidth + 8), 0, 0), Size = UDim2.fromOffset(badgeWidth, 24),
+                        TextColor3 = Theme.Accent, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Right,
+                    })
+                end
+                row.MouseButton1Click:Connect(function()
+                    closePopup()
+                    safe(set, item.Name)
+                    refresh()
+                end)
+                table.insert(rows, row)
+            end
+        end
+        table.insert(refreshers, refresh)
+        refresh()
     end
 
     -- ---------- config registry ----------
@@ -4574,6 +4687,7 @@ end)();
         end)
     end
 
+    local configTab = Library.Tab("Configs")
     local menu = Library.Tab("Menu")
     local interface = menu:Group("Interface", 1)
     interface:Keybind("Show / hide key",
@@ -4629,16 +4743,19 @@ end)();
     themeGroup:Button("Reset colors", function() applyPreset("Default") end)
 
     local runAutoload = function() end
-    local configs = menu:Group("Configs", 1, true)
     do
         local Json = game:GetService("HttpService") -- local JSON encode/decode only, no requests
         local Folder = "RagWare"
         local ConfigFolder = Folder .. "/configs"
         local AutoloadFile = Folder .. "/autoload.txt"
+        local IndexFile = Folder .. "/index.json"
         local hasFiles = typeof(writefile) == "function" and typeof(readfile) == "function" and typeof(isfile) == "function"
             and typeof(makefolder) == "function" and typeof(isfolder) == "function"
-        local sessionNames = {}
-        local selectedConfig, typedConfig = nil, ""
+        local canDelete = typeof(delfile) == "function"
+
+        local selectedConfig, typedName = nil, ""
+        local autoloadName = nil
+        local nameCache, nameCacheAt, detailCache = nil, 0, {}
 
         local function notify(message)
             Library:Notify({ Title = "Config", Description = message, Time = 3 })
@@ -4646,11 +4763,11 @@ end)();
 
         -- Names become file names, so only letters, digits, space, underscore and dash are accepted.
         local function cleanName(raw)
-            local name = string.match(raw or "", "^%s*(.-)%s*$")
+            local name = string.match(tostring(raw or ""), "^%s*(.-)%s*$")
             if name == "" or #name > 32 or string.find(name, "[^%w _%-]") then return nil end
             return name
         end
-
+        local function sameName(a, b) return string.lower(a) == string.lower(b) end
         local function pathOf(name) return ConfigFolder .. "/" .. name .. ".json" end
 
         local function ensureFolders()
@@ -4658,25 +4775,56 @@ end)();
             if not isfolder(ConfigFolder) then makefolder(ConfigFolder) end
         end
 
+        -- The index file keeps the list working on executors without listfiles.
+        local function readIndex()
+            local names = {}
+            pcall(function()
+                if not isfile(IndexFile) then return end
+                local decoded = Json:JSONDecode(readfile(IndexFile))
+                if type(decoded) == "table" then
+                    for _, name in ipairs(decoded) do
+                        if type(name) == "string" and cleanName(name) then table.insert(names, name) end
+                    end
+                end
+            end)
+            return names
+        end
+
+        local function invalidate()
+            nameCache, detailCache = nil, {}
+        end
+
         local function listConfigs()
+            if nameCache and os.clock() - nameCacheAt < 2 then return nameCache end
             local names, seen = {}, {}
-            if hasFiles and typeof(listfiles) == "function" then
+            local function consider(name)
+                if name and cleanName(name) and not seen[name] and isfile(pathOf(name)) then
+                    seen[name] = true
+                    table.insert(names, name)
+                end
+            end
+            if hasFiles then
                 pcall(function()
-                    if not isfolder(ConfigFolder) then return end
-                    for _, file in ipairs(listfiles(ConfigFolder)) do
-                        local name = string.match(file, "([^/\\]+)%.json$")
-                        if name and cleanName(name) and not seen[name] then
-                            seen[name] = true
-                            table.insert(names, name)
+                    if typeof(listfiles) == "function" and isfolder(ConfigFolder) then
+                        for _, file in ipairs(listfiles(ConfigFolder)) do
+                            consider(string.match(file, "([^/\\]+)%.json$"))
                         end
                     end
+                    for _, name in ipairs(readIndex()) do consider(name) end
                 end)
             end
-            for name in pairs(sessionNames) do
-                if not seen[name] and isfile(pathOf(name)) then table.insert(names, name) end
-            end
-            table.sort(names)
+            table.sort(names, function(a, b) return string.lower(a) < string.lower(b) end)
+            nameCache, nameCacheAt = names, os.clock()
+            if selectedConfig and not seen[selectedConfig] then selectedConfig = nil end
             return names
+        end
+
+        local function persistIndex()
+            invalidate()
+            pcall(function()
+                ensureFolders()
+                writefile(IndexFile, Json:JSONEncode(listConfigs()))
+            end)
         end
 
         local function readAutoload()
@@ -4687,79 +4835,184 @@ end)();
             end)
             return ok and cleanName(raw) or nil
         end
+        autoloadName = readAutoload()
 
-        local function loadConfig(name)
-            local file = pathOf(name)
-            if not isfile(file) then return false, "not found" end
-            local ok, decoded = pcall(function() return Json:JSONDecode(readfile(file)) end)
-            if not ok or type(decoded) ~= "table" or type(decoded.values) ~= "table" then return false, "unreadable file" end
-            local applied, skipped = Library.ApplyConfig(decoded.values)
-            return true, applied, skipped
+        local function writeAutoload(name)
+            ensureFolders()
+            if name then
+                writefile(AutoloadFile, name)
+            elseif canDelete then
+                pcall(delfile, AutoloadFile)
+            else
+                writefile(AutoloadFile, "")
+            end
+            autoloadName = name
         end
 
-        configs:Dropdown("Saved configs", listConfigs,
-            function() return selectedConfig end,
-            function(choice) selectedConfig = choice end)
-        configs:Input("Config name", function() return typedConfig end, function(v) typedConfig = v end)
+        local function readConfigFile(name)
+            local file = pathOf(name)
+            if not isfile(file) then return nil, "not found" end
+            local ok, decoded = pcall(function() return Json:JSONDecode(readfile(file)) end)
+            if not ok or type(decoded) ~= "table" or type(decoded.values) ~= "table" then return nil, "unreadable file" end
+            return decoded
+        end
 
-        configs:Button("Save config", function()
-            if not hasFiles then return notify("This executor has no file support") end
-            local name = cleanName(typedConfig) or selectedConfig
-            if not name then return notify("Type a name (letters, digits, space, _ -)") end
-            local ok, err = pcall(function()
-                ensureFolders()
-                writefile(pathOf(name), Json:JSONEncode({ version = 1, place = game.PlaceId, values = Library.CollectConfig() }))
-            end)
-            if not ok then return notify("Save failed: " .. tostring(err)) end
-            sessionNames[name] = true
-            selectedConfig = name
-            notify(name .. " saved")
-        end)
+        local function writeConfigFile(name)
+            ensureFolders()
+            writefile(pathOf(name), Json:JSONEncode({
+                version = 1, place = game.PlaceId, savedAt = os.time(), values = Library.CollectConfig(),
+            }))
+        end
 
-        configs:Button("Load config", function()
-            if not hasFiles then return notify("This executor has no file support") end
-            local name = selectedConfig or cleanName(typedConfig)
-            if not name then return notify("Select a config") end
-            local ok, applied, skipped = loadConfig(name)
-            if not ok then return notify("Load failed: " .. tostring(applied)) end
-            notify(string.format("%s loaded (%d values, %d rejected)", name, applied, skipped))
-        end)
-
-        configs:Button("Delete config", function()
-            if not hasFiles or typeof(delfile) ~= "function" then return notify("Delete is not supported here") end
-            if not selectedConfig then return notify("Select a config") end
-            pcall(delfile, pathOf(selectedConfig))
-            if readAutoload() == selectedConfig then pcall(delfile, AutoloadFile) end
-            sessionNames[selectedConfig] = nil
-            notify(selectedConfig .. " deleted")
-            selectedConfig = nil
-        end)
-
-        configs:Toggle("Autoload selected on start",
-            function() return selectedConfig ~= nil and readAutoload() == selectedConfig end,
-            function(on)
-                if not hasFiles then return notify("This executor has no file support") end
-                if on then
-                    if not selectedConfig then return notify("Select a config first") end
-                    ensureFolders()
-                    writefile(AutoloadFile, selectedConfig)
-                elseif typeof(delfile) == "function" then
-                    pcall(delfile, AutoloadFile)
-                else
-                    writefile(AutoloadFile, "")
+        local function describe(name)
+            if detailCache[name] then return detailCache[name] end
+            local decoded = readConfigFile(name)
+            local info
+            if decoded then
+                local count = 0
+                for _ in pairs(decoded.values) do count += 1 end
+                local when = "unknown date"
+                if type(decoded.savedAt) == "number" and decoded.savedAt > 0 and decoded.savedAt < 4e9 then
+                    local ok, formatted = pcall(os.date, "%Y-%m-%d %H:%M", decoded.savedAt)
+                    if ok then when = formatted end
                 end
+                info = string.format("%d values  |  saved %s", count, when)
+            else
+                info = "unreadable file"
+            end
+            detailCache[name] = info
+            return info
+        end
+
+        local function needFiles()
+            if hasFiles then return true end
+            notify("This executor has no file support")
+            return false
+        end
+
+        -- ---------- actions ----------
+        local function saveAsNew()
+            if not needFiles() then return end
+            local name = cleanName(typedName)
+            if not name then return notify("Type a name first (letters, digits, space, _ -, max 32)") end
+            for _, existing in ipairs(listConfigs()) do
+                if sameName(existing, name) then return notify(existing .. " already exists. Select it and use Overwrite") end
+            end
+            local ok, err = pcall(writeConfigFile, name)
+            if not ok then return notify("Save failed: " .. tostring(err)) end
+            persistIndex()
+            selectedConfig, typedName = name, ""
+            notify(name .. " created")
+        end
+
+        local function overwriteSelected()
+            if not needFiles() then return end
+            if not selectedConfig then return notify("Select a config first") end
+            local ok, err = pcall(writeConfigFile, selectedConfig)
+            if not ok then return notify("Overwrite failed: " .. tostring(err)) end
+            invalidate()
+            notify(selectedConfig .. " overwritten with your current settings")
+        end
+
+        local function loadSelected()
+            if not needFiles() then return end
+            if not selectedConfig then return notify("Select a config first") end
+            local decoded, err = readConfigFile(selectedConfig)
+            if not decoded then return notify("Load failed: " .. tostring(err)) end
+            local applied, skipped = Library.ApplyConfig(decoded.values)
+            notify(string.format("%s loaded (%d values, %d rejected)", selectedConfig, applied, skipped))
+        end
+
+        local function deleteSelected()
+            if not needFiles() then return end
+            if not canDelete then return notify("Delete is not supported by this executor") end
+            if not selectedConfig then return notify("Select a config first") end
+            local name = selectedConfig
+            pcall(delfile, pathOf(name))
+            if isfile(pathOf(name)) then return notify("Could not delete " .. name) end
+            if autoloadName == name then pcall(writeAutoload, nil) end
+            persistIndex()
+            selectedConfig = nil
+            notify(name .. " deleted")
+        end
+
+        local function renameSelected()
+            if not needFiles() then return end
+            if not canDelete then return notify("Rename needs delfile support") end
+            if not selectedConfig then return notify("Select a config first") end
+            local newName = cleanName(typedName)
+            if not newName then return notify("Type the new name first") end
+            local oldName = selectedConfig
+            if newName == oldName then return notify("That is already its name") end
+            if sameName(newName, oldName) then return notify("Names that differ only by letter case are not allowed") end
+            for _, existing in ipairs(listConfigs()) do
+                if sameName(existing, newName) then return notify(existing .. " already exists") end
+            end
+            local ok, err = pcall(function()
+                local content = readfile(pathOf(oldName))
+                writefile(pathOf(newName), content)
+                if readfile(pathOf(newName)) ~= content then
+                    pcall(delfile, pathOf(newName))
+                    error("could not verify the new file")
+                end
+                delfile(pathOf(oldName))
             end)
+            if not ok then return notify("Rename failed: " .. tostring(err)) end
+            if autoloadName == oldName then pcall(writeAutoload, newName) end
+            persistIndex()
+            selectedConfig, typedName = newName, ""
+            notify(oldName .. " renamed to " .. newName)
+        end
+
+        -- ---------- layout ----------
+        local mine = configTab:Group("Your Configs", 1, true)
+        mine:Label(function()
+            local count = #listConfigs()
+            if count == 0 then return "No configs yet. Type a name on the right and press Save as new." end
+            return count .. (count == 1 and " config" or " configs") .. ". Click one to select it."
+        end, 28)
+        mine:List(190, function()
+            local items = {}
+            for _, name in ipairs(listConfigs()) do
+                table.insert(items, { Name = name, Badge = (name == autoloadName) and "AUTOLOAD" or nil })
+            end
+            return items
+        end, function() return selectedConfig end, function(name) selectedConfig = name end, "No configs yet")
+
+        local selected = configTab:Group("Selected Config", 2, true)
+        selected:Label(function()
+            if not selectedConfig then return "Nothing selected" end
+            return selectedConfig .. "\n" .. describe(selectedConfig)
+        end, 32)
+        selected:Buttons({ { "Load", loadSelected }, { "Overwrite", overwriteSelected, true } })
+        selected:Buttons({ { "Delete", deleteSelected, true }, { "Refresh list", function()
+            invalidate()
+            notify("List refreshed")
+        end } })
+        selected:Toggle("Autoload on start",
+            function() return selectedConfig ~= nil and autoloadName == selectedConfig end,
+            function(on)
+                if not needFiles() then return end
+                if on and not selectedConfig then return notify("Select a config first") end
+                local ok, err = pcall(writeAutoload, on and selectedConfig or nil)
+                if not ok then notify("Autoload change failed: " .. tostring(err)) end
+            end)
+
+        local manage = configTab:Group("Create or Rename", 2, true)
+        manage:Input("Name", function() return typedName end, function(value) typedName = value end)
+        manage:Buttons({ { "Save as new", saveAsNew }, { "Rename selected", renameSelected } })
+        manage:Label(function()
+            return "A config stores every toggle, slider, keybind and color in the menu. Overwrite replaces the selected one with your current settings."
+        end, 48)
 
         runAutoload = function()
-            local name = readAutoload()
+            local name = autoloadName
             if not name then return end
-            local ok, applied, skipped = loadConfig(name)
-            if ok then
-                selectedConfig = name
-                notify(string.format("Autoloaded %s (%d values, %d rejected)", name, applied, skipped))
-            else
-                notify("Autoload of " .. name .. " failed: " .. tostring(applied))
-            end
+            local decoded, err = readConfigFile(name)
+            if not decoded then return notify("Autoload of " .. name .. " failed: " .. tostring(err)) end
+            local applied, skipped = Library.ApplyConfig(decoded.values)
+            selectedConfig = name
+            notify(string.format("Autoloaded %s (%d values, %d rejected)", name, applied, skipped))
         end
     end
 
