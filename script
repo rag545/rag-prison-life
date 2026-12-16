@@ -3239,14 +3239,42 @@ Library = (function()
         Off = Color3.fromRGB(70, 82, 104),
     }
 
-    local Lib = { MenuKey = Enum.KeyCode.RightShift }
+    local Lib = { MenuKey = Enum.KeyCode.RightShift, Theme = Theme, ThemeVersion = 0 }
     local refreshers, keybinds = {}, {}
     local activeDrag, capturing, openPopup, openAnchor = nil, nil, nil, nil
 
+    local ThemeRoles = { "Window", "Sidebar", "Group", "Field", "Stroke", "Accent", "Text", "Dim", "Off" }
+    local ThemedProps = { BackgroundColor3 = true, TextColor3 = true, Color = true, ScrollBarImageColor3 = true, TextStrokeColor3 = true }
+    local bindings, bindingsSincePrune = {}, 0
+
+    local function pruneBindings()
+        local root, kept = Lib.Root, {}
+        for _, binding in ipairs(bindings) do
+            local object = binding.Object
+            if object.Parent ~= nil and (root == nil or object:IsDescendantOf(root)) then
+                table.insert(kept, binding)
+            end
+        end
+        bindings = kept
+        bindingsSincePrune = 0
+    end
+
     local function new(class, props, parent)
         local object = Instance.new(class)
-        for key, value in pairs(props) do object[key] = value end
+        for key, value in pairs(props) do
+            object[key] = value
+            if ThemedProps[key] and typeof(value) == "Color3" then
+                for _, role in ipairs(ThemeRoles) do
+                    if Theme[role] == value then
+                        table.insert(bindings, { Object = object, Prop = key, Role = role })
+                        break
+                    end
+                end
+            end
+        end
         object.Parent = parent
+        bindingsSincePrune += 1
+        if bindingsSincePrune >= 300 then pruneBindings() end
         return object
     end
     local function corner(object, radius)
@@ -3302,6 +3330,7 @@ Library = (function()
     end
     if not pcall(makeGui, guiParent) then makeGui(playerGui) end
     getgenv().RagWareMenu = gui
+    Lib.Root = gui
 
     local viewport = camera.ViewportSize
     local scale = math.clamp(math.min(viewport.X / 760, viewport.Y / 520), 0.55, 1)
@@ -3390,7 +3419,7 @@ Library = (function()
     Lib.MobileMode = Lib.Platform == "Mobile"
 
     -- Touch button that opens and closes the menu: draggable, with a custom shape, size, opacity, color and text.
-    Lib.Icon = { Shape = "Circle", Size = 44, Opacity = 1, Color = Theme.Accent, Text = "R", FX = nil, FY = nil }
+    Lib.Icon = { Shape = "Circle", Size = 44, Opacity = 1, Color = nil, Text = "R", FX = nil, FY = nil }
     Lib.IconShapes = { "Circle", "Rounded", "Square" }
     local IconFile = "RagWare/icon.json"
     local IconJson = game:GetService("HttpService") -- local JSON only, no requests
@@ -3426,8 +3455,8 @@ Library = (function()
         mobileToggle.BackgroundTransparency = 1 - icon.Opacity
         mobileToggle.Text = icon.Text
         mobileToggle.TextSize = math.clamp(math.floor(height * 0.45), 12, 36)
-        mobileToggle.TextColor3 = icon.Color
-        iconStroke.Color = icon.Color
+        mobileToggle.TextColor3 = icon.Color or Theme.Accent
+        iconStroke.Color = icon.Color or Theme.Accent
         if icon.Shape == "Circle" then
             iconCorner.CornerRadius = UDim.new(0.5, 0)
         elseif icon.Shape == "Rounded" then
@@ -3589,14 +3618,14 @@ Library = (function()
         corner(track, 8)
         local knob = new("Frame", { Size = UDim2.fromOffset(12, 12), BorderSizePixel = 0 }, track)
         corner(knob, 6)
-        local shown = nil
+        local shown, shownVersion = nil, -1
         local function refresh()
             local state = get() == true
-            if state == shown then return end
-            shown = state
+            if state == shown and shownVersion == Lib.ThemeVersion then return end
+            shown, shownVersion = state, Lib.ThemeVersion
             TweenService:Create(knob, TweenInfo.new(0.12), { Position = UDim2.fromOffset(state and 20 or 2, 2) }):Play()
             knob.BackgroundColor3 = state and Theme.Accent or Theme.Off
-            track.BackgroundColor3 = state and Color3.fromRGB(6, 46, 74) or Theme.Field
+            track.BackgroundColor3 = state and Theme.Field:Lerp(Theme.Accent, 0.18) or Theme.Field
         end
         track.MouseButton1Click:Connect(function()
             safe(set, not (get() == true))
@@ -3953,6 +3982,22 @@ Library = (function()
     local function nextOrder()
         navOrder += 1
         return navOrder
+    end
+
+    -- Re-colors the whole menu in place. Every Theme color given to a new instance is bound to its role here.
+    function Lib.RefreshTheme()
+        pruneBindings()
+        for _, binding in ipairs(bindings) do
+            binding.Object[binding.Prop] = Theme[binding.Role]
+        end
+        for _, tab in ipairs(tabs) do
+            local selected = tab.Page.Visible
+            tab.Button.BackgroundTransparency = selected and 0 or 1
+            tab.Button.TextColor3 = selected and Theme.Accent or Theme.Dim
+        end
+        Lib.ThemeVersion += 1
+        for _, refresh in ipairs(refreshers) do pcall(refresh) end
+        if Lib.ApplyIcon then Lib.ApplyIcon() end
     end
 
     function Lib.Category(name)
@@ -4538,6 +4583,51 @@ end)();
         function() return Library.Watermark.Visible end,
         function(on) Library.Watermark.Visible = on end)
 
+    local themeGroup = menu:Group("Interface Colors", 1)
+    local rgb = Color3.fromRGB
+    local Presets = {
+        Default = { Accent = rgb(0, 168, 255), Window = rgb(9, 11, 17), Sidebar = rgb(11, 16, 27), Group = rgb(13, 17, 26),
+            Field = rgb(18, 24, 36), Stroke = rgb(28, 37, 54), Text = rgb(232, 238, 247), Dim = rgb(126, 139, 163) },
+        Purple = { Accent = rgb(168, 85, 247), Window = rgb(12, 9, 20), Sidebar = rgb(16, 11, 27), Group = rgb(19, 13, 30),
+            Field = rgb(27, 18, 42), Stroke = rgb(47, 31, 72), Text = rgb(238, 232, 247), Dim = rgb(150, 135, 175) },
+        Green = { Accent = rgb(34, 197, 94), Window = rgb(8, 14, 11), Sidebar = rgb(10, 19, 14), Group = rgb(12, 22, 16),
+            Field = rgb(17, 32, 23), Stroke = rgb(28, 52, 38), Text = rgb(232, 247, 238), Dim = rgb(128, 160, 140) },
+        Red = { Accent = rgb(239, 68, 68), Window = rgb(15, 9, 10), Sidebar = rgb(22, 11, 13), Group = rgb(25, 13, 15),
+            Field = rgb(36, 18, 21), Stroke = rgb(60, 29, 34), Text = rgb(247, 232, 233), Dim = rgb(170, 132, 136) },
+        Pink = { Accent = rgb(244, 114, 182), Window = rgb(15, 9, 13), Sidebar = rgb(22, 11, 18), Group = rgb(25, 13, 21),
+            Field = rgb(38, 18, 31), Stroke = rgb(62, 29, 50), Text = rgb(247, 232, 241), Dim = rgb(170, 132, 158) },
+        Light = { Accent = rgb(0, 120, 230), Window = rgb(240, 242, 246), Sidebar = rgb(230, 234, 240), Group = rgb(248, 249, 251),
+            Field = rgb(222, 227, 235), Stroke = rgb(200, 208, 220), Text = rgb(20, 26, 38), Dim = rgb(95, 106, 128) },
+    }
+    local currentPreset = "Default"
+    local function sameColor(a, b)
+        return math.abs(a.R - b.R) < 0.004 and math.abs(a.G - b.G) < 0.004 and math.abs(a.B - b.B) < 0.004
+    end
+    local function applyPreset(name)
+        local preset = Presets[name]
+        if not preset then
+            currentPreset = "Custom"
+            return
+        end
+        for role, color in pairs(preset) do Library.Theme[role] = color end
+        currentPreset = name
+        Library.RefreshTheme()
+    end
+    themeGroup:Dropdown("Preset", { "Default", "Purple", "Green", "Red", "Pink", "Light", "Custom" },
+        function() return currentPreset end, applyPreset)
+    for _, entry in ipairs({
+        { "Accent", "Accent" }, { "Background", "Window" }, { "Sidebar", "Sidebar" }, { "Panels", "Group" },
+        { "Controls", "Field" }, { "Borders", "Stroke" }, { "Text", "Text" }, { "Secondary text", "Dim" },
+    }) do
+        local role = entry[2]
+        themeGroup:Color(entry[1], function() return Library.Theme[role] end, function(color)
+            if not sameColor(Library.Theme[role], color) then currentPreset = "Custom" end
+            Library.Theme[role] = color
+            Library.RefreshTheme()
+        end)
+    end
+    themeGroup:Button("Reset colors", function() applyPreset("Default") end)
+
     local runAutoload = function() end
     local configs = menu:Group("Configs", 1, true)
     do
@@ -4697,7 +4787,7 @@ end)();
         function() return Library.Icon.Opacity end,
         function(v) Library.Icon.Opacity = v Library.ApplyIcon() end)
     iconGroup:Color("Color",
-        function() return Library.Icon.Color end,
+        function() return Library.Icon.Color or Library.Theme.Accent end,
         function(v) Library.Icon.Color = v Library.ApplyIcon() end)
     iconGroup:Button("Reset icon position", Library.ResetIconPosition)
 
