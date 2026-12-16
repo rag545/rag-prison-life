@@ -3241,7 +3241,7 @@ Library = (function()
 
     local Lib = { MenuKey = Enum.KeyCode.RightShift, Theme = Theme, ThemeVersion = 0 }
     local refreshers, keybinds = {}, {}
-    local activeDrag, capturing, openPopup, openAnchor = nil, nil, nil, nil
+    local activeDrag, capturing, openPopup, openAnchor, activeField = nil, nil, nil, nil, nil
 
     local ThemeRoles = { "Window", "Sidebar", "Group", "Field", "Stroke", "Accent", "Text", "Dim", "Off" }
     local ThemedProps = { BackgroundColor3 = true, TextColor3 = true, Color = true, ScrollBarImageColor3 = true, TextStrokeColor3 = true }
@@ -3373,14 +3373,17 @@ Library = (function()
     local body = new("Frame", { Position = UDim2.fromOffset(160, 42), Size = UDim2.new(1, -160, 1, -42), BackgroundTransparency = 1 }, window)
     local popupLayer = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 50 }, gui)
 
-    local function closePopup()
+    local endEditing = nil
+    -- keepEditing = true closes only the popup; otherwise any text field being edited is saved and closed too.
+    local function closePopup(keepEditing)
         if openPopup then openPopup:Destroy() end
         openPopup, openAnchor = nil, nil
+        if not keepEditing and endEditing then endEditing() end
     end
 
-    local function popup(anchor, width, height)
+    local function popup(anchor, width, height, keepEditing)
         local same = openAnchor == anchor
-        closePopup()
+        closePopup(keepEditing)
         if same then return nil end
         local frame = new("Frame", {
             Size = UDim2.fromOffset(width, height), BackgroundColor3 = Theme.Field,
@@ -3397,6 +3400,106 @@ Library = (function()
         frame.Position = UDim2.fromOffset(x, y)
         openPopup, openAnchor = frame, anchor
         return frame
+    end
+
+    -- ---------- text editing (custom field, physical keys or on-screen keyboard) ----------
+    -- Roblox TextBoxes often cannot take focus inside executor GUIs, so text is edited without them.
+    local ContextActionService = game:GetService("ContextActionService")
+    local KeyShift = {
+        ["1"] = "!", ["2"] = "@", ["3"] = "#", ["4"] = "$", ["5"] = "%", ["6"] = "^", ["7"] = "&", ["8"] = "*",
+        ["9"] = "(", ["0"] = ")", ["-"] = "_", ["="] = "+", ["["] = "{", ["]"] = "}", [";"] = ":", ["'"] = '"',
+        [","] = "<", ["."] = ">", ["/"] = "?", ["\\"] = "|", ["`"] = "~",
+    }
+
+    local function keyChar(keyCode)
+        if keyCode == Enum.KeyCode.Space then return " " end
+        local ok, value = pcall(function() return UserInputService:GetStringForKeyCode(keyCode) end)
+        if not ok or type(value) ~= "string" or #value ~= 1 then return nil end
+        local byte = string.byte(value)
+        if byte < 32 or byte > 126 then return nil end
+        local char = string.lower(value)
+        local shift = UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) or UserInputService:IsKeyDown(Enum.KeyCode.RightShift)
+        if shift then char = KeyShift[char] or string.upper(char) end
+        return char
+    end
+
+    -- While a field is being edited the game must not see the keys (otherwise typing "w" walks forward).
+    local function bindTypingSink()
+        pcall(function()
+            ContextActionService:BindActionAtPriority("RagWareTyping", function()
+                return Enum.ContextActionResult.Sink
+            end, false, 3000, Enum.UserInputType.Keyboard)
+        end)
+    end
+    local function unbindTypingSink()
+        pcall(function() ContextActionService:UnbindAction("RagWareTyping") end)
+    end
+
+    endEditing = function()
+        local field = activeField
+        if not field then return end
+        activeField = nil
+        unbindTypingSink()
+        field.Finish()
+    end
+
+    local function openKeyboard(anchor)
+        local frame = popup(anchor, 256, 166, true)
+        if not frame then return end
+        local shifted, order = false, 0
+        local letters = {}
+
+        local function typeChar(char)
+            if activeField then activeField.Type(char) end
+        end
+        local function key(parent, label, width, onClick, textSize)
+            order += 1
+            local object = button(parent, label, {
+                Size = UDim2.fromOffset(width, 28), TextSize = textSize or 12,
+                BackgroundColor3 = Theme.Stroke, LayoutOrder = order,
+            })
+            corner(object, 4)
+            object.MouseButton1Click:Connect(function() onClick(object) end)
+            return object
+        end
+        local function rowAt(index)
+            local row = new("Frame", {
+                Position = UDim2.fromOffset(0, 6 + (index - 1) * 31), Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1,
+            }, frame)
+            list(row, 3, Enum.FillDirection.Horizontal).HorizontalAlignment = Enum.HorizontalAlignment.Center
+            return row
+        end
+        local function addLetters(row, chars)
+            for char in string.gmatch(chars, ".") do
+                local isLetter = string.find(char, "%a") ~= nil
+                local object = key(row, char, 22, function()
+                    typeChar((isLetter and shifted) and string.upper(char) or char)
+                end)
+                if isLetter then table.insert(letters, { Button = object, Char = char }) end
+            end
+        end
+
+        addLetters(rowAt(1), "1234567890")
+        addLetters(rowAt(2), "qwertyuiop")
+        addLetters(rowAt(3), "asdfghjkl")
+        local fourth = rowAt(4)
+        key(fourth, "Shift", 32, function(object)
+            shifted = not shifted
+            for _, entry in ipairs(letters) do
+                entry.Button.Text = shifted and string.upper(entry.Char) or entry.Char
+            end
+            object.TextColor3 = shifted and Theme.Accent or Theme.Text
+        end, 9)
+        addLetters(fourth, "zxcvbnm")
+        key(fourth, "Del", 32, function()
+            if activeField then activeField.Backspace() end
+        end, 9)
+        local fifth = rowAt(5)
+        key(fifth, "_", 22, function() typeChar("_") end)
+        key(fifth, "-", 22, function() typeChar("-") end)
+        key(fifth, ".", 22, function() typeChar(".") end)
+        key(fifth, "space", 100, function() typeChar(" ") end, 10)
+        key(fifth, "Done", 60, function() closePopup() end, 11)
     end
 
     function Lib.SetVisible(visible)
@@ -3553,6 +3656,21 @@ Library = (function()
     end)
     UserInputService.InputBegan:Connect(function(input, processed)
         if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+        if activeField then
+            local code = input.KeyCode
+            if code == Enum.KeyCode.Return or code == Enum.KeyCode.KeypadEnter then
+                closePopup()
+            elseif code == Enum.KeyCode.Escape then
+                activeField.Cancelled = true
+                closePopup()
+            elseif code == Enum.KeyCode.Backspace then
+                activeField.Backspace()
+            else
+                local char = keyChar(code)
+                if char then activeField.Type(char) end
+            end
+            return
+        end
         if capturing then
             local apply = capturing
             capturing = nil
@@ -3823,35 +3941,125 @@ Library = (function()
         refresh()
     end
 
-    function Group:Input(label, get, set)
-        local row = self:_row(label, 24, 0.45)
-        local box = new("TextBox", {
-            Position = UDim2.fromScale(0.45, 0), Size = UDim2.new(0.55, 0, 1, 0),
-            BackgroundColor3 = Theme.Field, BorderSizePixel = 0, Font = Enum.Font.GothamMedium,
-            TextSize = 12, TextColor3 = Theme.Text, Text = tostring(get()), ClearTextOnFocus = false,
+    -- Text field: click it and type on the keyboard, or use the on-screen keyboard (opens by itself on touch devices).
+    -- Enter or tapping anywhere else saves, Escape cancels. Without a label the field uses the full row width.
+    function Group:Input(label, get, set, placeholder, maxLength, charPattern)
+        maxLength = maxLength or 64
+        local row = self:_row(label, label and 24 or 28, 0.45)
+        local field = button(row, "", {
+            Position = label and UDim2.fromScale(0.45, 0) or UDim2.fromScale(0, 0),
+            Size = label and UDim2.new(0.55, -28, 1, 0) or UDim2.new(1, -28, 1, 0),
             ClipsDescendants = true,
-        }, row)
-        corner(box)
-        stroke(box)
-        box.FocusLost:Connect(function()
-            safe(set, box.Text)
-            box.Text = tostring(get())
+        })
+        corner(field)
+        local fieldStroke = new("UIStroke", { Color = Theme.Stroke, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, field)
+        pad(field, 8, 8, 0, 0)
+        local keyboardButton = button(row, "KB", {
+            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0),
+            Size = UDim2.fromOffset(24, 20), TextSize = 9, TextColor3 = Theme.Dim,
+        })
+        corner(keyboardButton, 4)
+        stroke(keyboardButton)
+
+        local buffer, original, editing = tostring(get()), "", false
+        local function redraw()
+            if editing then
+                field.Text = buffer .. "|"
+                field.TextColor3 = Theme.Text
+                field.TextXAlignment = Enum.TextXAlignment.Right
+                fieldStroke.Color = Theme.Accent
+            else
+                local empty = buffer == ""
+                field.Text = empty and (placeholder or "") or buffer
+                field.TextColor3 = empty and Theme.Dim or Theme.Text
+                field.TextXAlignment = Enum.TextXAlignment.Left
+                fieldStroke.Color = Theme.Stroke
+            end
+        end
+
+        local handle = { Cancelled = false }
+        function handle.Type(char)
+            if charPattern and not string.find(char, charPattern) then return end
+            if #buffer >= maxLength then return end
+            buffer ..= char
+            redraw()
+        end
+        function handle.Backspace()
+            buffer = string.sub(buffer, 1, math.max(#buffer - 1, 0))
+            redraw()
+        end
+        function handle.Finish()
+            editing = false
+            if handle.Cancelled then
+                buffer = original
+            else
+                safe(set, buffer)
+                buffer = tostring(get())
+            end
+            handle.Cancelled = false
+            redraw()
+        end
+
+        local function begin(showKeyboard)
+            closePopup() -- ends any other field and closes open popups
+            editing, original, buffer = true, tostring(get()), tostring(get())
+            handle.Cancelled = false
+            activeField = handle
+            bindTypingSink()
+            redraw()
+            if showKeyboard then openKeyboard(field) end
+        end
+
+        field.MouseButton1Click:Connect(function()
+            if editing then
+                closePopup()
+            else
+                begin(Lib.MobileMode or (UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled))
+            end
         end)
+        keyboardButton.MouseButton1Click:Connect(function()
+            if not editing then
+                begin(true)
+            elseif openPopup then
+                closePopup(true) -- hide the keyboard but keep editing
+            else
+                openKeyboard(field)
+            end
+        end)
+
         table.insert(refreshers, function()
-            if not box:IsFocused() then box.Text = tostring(get()) end
+            if not editing then buffer = tostring(get()) end
+            redraw()
         end)
+        redraw()
     end
 
-    -- Action button. With `confirm`, the first tap arms it ("Confirm?" for 3 seconds) and the second tap runs it.
-    local function actionButton(parent, label, callback, confirm, size)
-        local object = button(parent, label, { Size = size })
+    local DangerColor = Color3.fromRGB(255, 110, 110)
+
+    -- Action button. style: nil (plain), "primary" (accent fill) or "danger" (red outline).
+    -- With `confirm`, the first tap arms it ("Confirm?" for 3 seconds) and the second tap runs it.
+    local function actionButton(parent, label, callback, confirm, size, style)
+        local props = { Size = size }
+        if style == "primary" then
+            props.BackgroundColor3 = Theme.Accent
+            props.TextColor3 = Theme.Window
+            props.Font = Enum.Font.GothamBold
+        elseif style == "danger" then
+            props.TextColor3 = DangerColor
+        end
+        local object = button(parent, label, props)
         corner(object)
-        stroke(object)
+        if style ~= "primary" then stroke(object, style == "danger" and DangerColor or nil) end
+        local function restingColor()
+            if style == "primary" then return Theme.Window end
+            if style == "danger" then return DangerColor end
+            return Theme.Text
+        end
         local armed = nil
         local function disarm()
             armed = nil
             object.Text = label
-            object.TextColor3 = Theme.Text
+            object.TextColor3 = restingColor()
         end
         object.MouseButton1Click:Connect(function()
             closePopup()
@@ -3859,7 +4067,7 @@ Library = (function()
                 local token = {}
                 armed = token
                 object.Text = "Confirm?"
-                object.TextColor3 = Color3.fromRGB(255, 110, 110)
+                object.TextColor3 = DangerColor
                 task.delay(3, function()
                     if armed == token then disarm() end
                 end)
@@ -3871,18 +4079,18 @@ Library = (function()
         return object
     end
 
-    function Group:Button(label, callback, confirm)
-        local row = self:_row(nil, 26)
-        actionButton(row, label, callback, confirm, UDim2.fromScale(1, 1))
+    function Group:Button(label, callback, confirm, style)
+        local row = self:_row(nil, 28)
+        actionButton(row, label, callback, confirm, UDim2.fromScale(1, 1), style)
     end
 
-    -- Several buttons side by side: specs = { { label, callback, confirm }, ... }
+    -- Several buttons side by side: specs = { { label, callback, confirm, style }, ... }
     function Group:Buttons(specs)
-        local row = self:_row(nil, 26)
+        local row = self:_row(nil, 28)
         list(row, 6, Enum.FillDirection.Horizontal)
         local count = #specs
         for _, spec in ipairs(specs) do
-            actionButton(row, spec[1], spec[2], spec[3], UDim2.new(1 / count, -(6 * (count - 1)) / count, 1, 0))
+            actionButton(row, spec[1], spec[2], spec[3], UDim2.new(1 / count, -(6 * (count - 1)) / count, 1, 0), spec[4])
         end
     end
 
@@ -3905,23 +4113,39 @@ Library = (function()
         refresh()
     end
 
+    -- Large title with a small line under it.
+    function Group:Heading(getTitle, getSub)
+        local row = self:_row(nil, 40)
+        local title = text(row, "", { Size = UDim2.new(1, 0, 0, 22), Font = Enum.Font.GothamBold, TextSize = 15 })
+        local sub = text(row, "", { Position = UDim2.fromOffset(0, 22), Size = UDim2.new(1, 0, 0, 16), TextColor3 = Theme.Dim, TextSize = 11 })
+        local shownTitle, shownSub = nil, nil
+        local function refresh()
+            local newTitle, newSub = tostring(getTitle()), tostring(getSub())
+            if newTitle ~= shownTitle then shownTitle = newTitle title.Text = newTitle end
+            if newSub ~= shownSub then shownSub = newSub sub.Text = newSub end
+        end
+        table.insert(refreshers, refresh)
+        refresh()
+    end
+
     -- Scrollable single-choice list that rebuilds itself when its items or the selection change.
     -- getItems returns { { Name = "...", Badge = "..." or nil }, ... } already sorted.
     function Group:List(height, getItems, get, set, emptyText)
         local frame = new("Frame", {
             Size = UDim2.new(1, 0, 0, height), BackgroundColor3 = Theme.Field, BorderSizePixel = 0,
         }, self.Content)
-        corner(frame, 5)
+        corner(frame, 6)
         stroke(frame)
         local scroll = new("ScrollingFrame", {
             Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0,
             ScrollBarThickness = 3, ScrollBarImageColor3 = Theme.Accent,
             CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
         }, frame)
-        list(scroll, 2)
-        pad(scroll, 4, 4, 4, 4)
+        list(scroll, 3)
+        pad(scroll, 5, 5, 5, 5)
         local empty = text(frame, emptyText or "Empty", {
-            Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, TextColor3 = Theme.Dim, Visible = false,
+            Size = UDim2.new(1, -24, 1, 0), Position = UDim2.fromOffset(12, 0), TextXAlignment = Enum.TextXAlignment.Center,
+            TextColor3 = Theme.Dim, TextWrapped = true, TextTruncate = Enum.TextTruncate.None, Visible = false,
         })
         local rows, signature = {}, nil
         local function refresh()
@@ -3938,20 +4162,33 @@ Library = (function()
             for index, item in ipairs(items) do
                 local isSelected = item.Name == selected
                 local row = button(scroll, "", {
-                    Size = UDim2.new(1, 0, 0, 24), LayoutOrder = index,
-                    BackgroundColor3 = Theme.Field:Lerp(Theme.Accent, 0.2),
+                    Size = UDim2.new(1, 0, 0, 32), LayoutOrder = index,
+                    BackgroundColor3 = Theme.Field:Lerp(Theme.Accent, 0.16),
                     BackgroundTransparency = isSelected and 0 or 1,
                 })
-                corner(row, 4)
-                local badgeWidth = item.Badge and 74 or 0
+                corner(row, 5)
+                if isSelected then
+                    local bar = new("Frame", {
+                        AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.fromOffset(3, 18),
+                        BackgroundColor3 = Theme.Accent, BorderSizePixel = 0,
+                    }, row)
+                    corner(bar, 2)
+                end
+                local badgeWidth = item.Badge and 66 or 0
                 text(row, item.Name, {
-                    Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -(16 + badgeWidth), 1, 0),
+                    Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -(20 + badgeWidth), 1, 0), TextSize = 13,
                     TextColor3 = isSelected and Theme.Accent or Theme.Text,
+                    Font = isSelected and Enum.Font.GothamBold or Enum.Font.GothamMedium,
                 })
                 if item.Badge then
-                    text(row, item.Badge, {
-                        Position = UDim2.new(1, -(badgeWidth + 8), 0, 0), Size = UDim2.fromOffset(badgeWidth, 24),
-                        TextColor3 = Theme.Accent, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Right,
+                    local pill = new("Frame", {
+                        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(badgeWidth, 16),
+                        BackgroundColor3 = Theme.Window:Lerp(Theme.Accent, 0.3), BorderSizePixel = 0,
+                    }, row)
+                    corner(pill, 8)
+                    text(pill, item.Badge, {
+                        Size = UDim2.fromScale(1, 1), TextColor3 = Theme.Accent, TextSize = 9, Font = Enum.Font.GothamBold,
+                        TextXAlignment = Enum.TextXAlignment.Center,
                     })
                 end
                 row.MouseButton1Click:Connect(function()
@@ -4968,24 +5205,28 @@ end)();
         local mine = configTab:Group("Your Configs", 1, true)
         mine:Label(function()
             local count = #listConfigs()
-            if count == 0 then return "No configs yet. Type a name on the right and press Save as new." end
-            return count .. (count == 1 and " config" or " configs") .. ". Click one to select it."
-        end, 28)
-        mine:List(190, function()
+            return count .. (count == 1 and " saved config" or " saved configs")
+        end, 14)
+        mine:List(268, function()
             local items = {}
             for _, name in ipairs(listConfigs()) do
                 table.insert(items, { Name = name, Badge = (name == autoloadName) and "AUTOLOAD" or nil })
             end
             return items
-        end, function() return selectedConfig end, function(name) selectedConfig = name end, "No configs yet")
+        end, function() return selectedConfig end, function(name) selectedConfig = name end,
+            "No configs yet.\nType a name on the right and press Create new.")
+
+        local manage = configTab:Group("Name", 2, true)
+        manage:Input(nil, function() return typedName end, function(value) typedName = value end, "Config name", 32, "[%w _%-]")
+        manage:Buttons({ { "Create new", saveAsNew, false, "primary" }, { "Rename selected", renameSelected } })
+        manage:Label(function() return "Letters, digits, space, _ and - (max 32)" end, 14)
 
         local selected = configTab:Group("Selected Config", 2, true)
-        selected:Label(function()
-            if not selectedConfig then return "Nothing selected" end
-            return selectedConfig .. "\n" .. describe(selectedConfig)
-        end, 32)
-        selected:Buttons({ { "Load", loadSelected }, { "Overwrite", overwriteSelected, true } })
-        selected:Buttons({ { "Delete", deleteSelected, true }, { "Refresh list", function()
+        selected:Heading(
+            function() return selectedConfig or "No config selected" end,
+            function() return selectedConfig and describe(selectedConfig) or "Pick one from the list" end)
+        selected:Buttons({ { "Load", loadSelected, false, "primary" }, { "Overwrite", overwriteSelected, true } })
+        selected:Buttons({ { "Delete", deleteSelected, true, "danger" }, { "Refresh list", function()
             invalidate()
             notify("List refreshed")
         end } })
@@ -4997,13 +5238,6 @@ end)();
                 local ok, err = pcall(writeAutoload, on and selectedConfig or nil)
                 if not ok then notify("Autoload change failed: " .. tostring(err)) end
             end)
-
-        local manage = configTab:Group("Create or Rename", 2, true)
-        manage:Input("Name", function() return typedName end, function(value) typedName = value end)
-        manage:Buttons({ { "Save as new", saveAsNew }, { "Rename selected", renameSelected } })
-        manage:Label(function()
-            return "A config stores every toggle, slider, keybind and color in the menu. Overwrite replaces the selected one with your current settings."
-        end, 48)
 
         runAutoload = function()
             local name = autoloadName
